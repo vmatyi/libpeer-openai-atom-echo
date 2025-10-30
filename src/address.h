@@ -5,6 +5,9 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+
+#if LWIP_IPV6
+
 #define ADDRSTRLEN INET6_ADDRSTRLEN
 
 typedef struct Address {
@@ -13,6 +16,18 @@ typedef struct Address {
   struct sockaddr_in6 sin6;
   uint16_t port;
 } Address;
+
+#else // LWIP_IPV6
+
+#define ADDRSTRLEN INET_ADDRSTRLEN
+
+typedef struct Address {
+  uint8_t family;
+  struct sockaddr_in sin;
+  uint16_t port;
+} Address;
+
+#endif // LWIP_IPV6
 
 void addr_set_family(Address* addr, int family);
 

@@ -23,9 +23,12 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
 #ifdef ESP32
   esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
   esp_netif_ip_info_t ip_info;
+#if LWIP_IPV6
   esp_ip6_addr_t ip6_info;
+#endif // LWIP_IPV6
 
   switch (addr->family) {
+#if LWIP_IPV6
     case AF_INET6:
       if (esp_netif_get_ip6_global(netif, &ip6_info) == ESP_OK) {
         memcpy(&addr->sin6.sin6_addr, &ip6_info.addr, 16);
@@ -35,6 +38,7 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
         ret = 1;
       }
       break;
+#endif // LWIP_IPV6
     case AF_INET:
     default:
       if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
@@ -116,9 +120,11 @@ int ports_resolve_addr(const char* host, Address* addr) {
   for (p = res; p != NULL; p = p->ai_next) {
     if (p->ai_family == addr->family) {
       switch (addr->family) {
+#if LWIP_IPV6
         case AF_INET6:
           memcpy(&addr->sin6, p->ai_addr, sizeof(struct sockaddr_in6));
           break;
+#endif // LWIP_IPV6
         case AF_INET:
         default:
           memcpy(&addr->sin, p->ai_addr, sizeof(struct sockaddr_in));
