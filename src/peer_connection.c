@@ -235,20 +235,26 @@ int peer_connection_send_video(PeerConnection* pc, const uint8_t* buf, size_t le
   return buffer_push_tail(pc->video_rb, buf, len);
 }
 
-int peer_connection_datachannel_send(PeerConnection* pc, char* message, size_t len) {
-  return peer_connection_datachannel_send_sid(pc, message, len, 0);
+static const uint16_t datachannel_sid = 1;
+
+int peer_connection_datachannel_send(PeerConnection* pc, const char* message, size_t len) {
+  return peer_connection_datachannel_send_sid(pc, message, len, datachannel_sid);
 }
 
-int peer_connection_datachannel_send_sid(PeerConnection* pc, char* message, size_t len, uint16_t sid) {
+int peer_connection_datachannel_send_str(PeerConnection* pc, const char* message) {
+  return peer_connection_datachannel_send_sid(pc, message, strlen(message), datachannel_sid);
+}
+
+int peer_connection_datachannel_send_sid(PeerConnection* pc, const char* message, size_t len, uint16_t sid) {
   if (!sctp_is_connected(&pc->sctp)) {
     LOGE("sctp not connected");
     return -1;
   }
 
   if (pc->config.datachannel == DATA_CHANNEL_STRING)
-    return sctp_outgoing_data(&pc->sctp, message, len, PPID_STRING, sid);
+    return sctp_outgoing_data(&pc->sctp, (void*)message, len, PPID_STRING, sid);
   else
-    return sctp_outgoing_data(&pc->sctp, message, len, PPID_BINARY, sid);
+    return sctp_outgoing_data(&pc->sctp, (void*)message, len, PPID_BINARY, sid);
 }
 
 static char* peer_connection_dtls_role_setup_value(DtlsSrtpRole d) {
@@ -581,4 +587,9 @@ int peer_connection_add_ice_candidate(PeerConnection* pc, char* candidate) {
 
   agent->remote_candidates_count++;
   return 0;
+}
+
+
+int peer_connection_send_datachannel_open(PeerConnection* pc, const char* label, const char* protocol) {
+  return sctp_send_datachannel_open(&pc->sctp, datachannel_sid, label, protocol);
 }

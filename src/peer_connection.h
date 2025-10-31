@@ -90,9 +90,10 @@ int peer_connection_loop(PeerConnection* pc);
  * @param[in] message buffer
  * @param[in] length of message
  */
-int peer_connection_datachannel_send(PeerConnection* pc, char* message, size_t len);
+int peer_connection_datachannel_send(PeerConnection* pc, const char* message, size_t len);
+int peer_connection_datachannel_send_str(PeerConnection* pc, const char* message);
 
-int peer_connection_datachannel_send_sid(PeerConnection* pc, char* message, size_t len, uint16_t sid);
+int peer_connection_datachannel_send_sid(PeerConnection* pc, const char* message, size_t len, uint16_t sid);
 
 int peer_connection_send_audio(PeerConnection* pc, const uint8_t* packet, size_t bytes);
 
@@ -150,6 +151,8 @@ char* peer_connection_lookup_sid_label(PeerConnection* pc, uint16_t sid);
  * @param[in] ice candidate
  */
 int peer_connection_add_ice_candidate(PeerConnection* pc, char* ice_candidate);
+
+int peer_connection_send_datachannel_open(PeerConnection* pc, const char* label, const char* protocol);
 
 #ifdef __cplusplus
 }

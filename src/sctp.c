@@ -223,8 +223,8 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
   if (!sctp)
     return;
 
-#ifdef HAVE_USRSCTP
   sctp_handle_sctp_packet(sctp, buf, len);
+#ifdef HAVE_USRSCTP
   usrsctp_conninput(sctp, buf, len, 0);
 #else
   size_t length = 0;
@@ -353,12 +353,14 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         // XXX: Initiate the sctp association
         if (!sctp->connected) {
           sctp->connected = 1;
+          LOGW("SCTP_COOKIE_ECHO");
           if (sctp->onopen) {
             sctp->onopen(sctp->userdata);
           }
         }
         break;
       case SCTP_ABORT:
+        LOGE("SCTP_ABORT");
         sctp->connected = 0;
         if (sctp->onclose) {
           sctp->onclose(sctp->userdata);
@@ -424,7 +426,7 @@ static void sctp_process_notification(Sctp* sctp, union sctp_notification* notif
 
       switch (notification->sn_assoc_change.sac_state) {
         case SCTP_COMM_UP:
-
+          LOGI("SCTP_COMM_UP");
           sctp->connected = 1;
           if (sctp->onopen) {
             sctp->onopen(sctp->userdata);
@@ -433,11 +435,19 @@ static void sctp_process_notification(Sctp* sctp, union sctp_notification* notif
           break;
 
         case SCTP_COMM_LOST:
-        case SCTP_SHUTDOWN_COMP:
+          LOGE("SCTP_COMM_LOST");
           sctp->connected = 0;
           if (sctp->onclose) {
             sctp->onclose(sctp->userdata);
           }
+          break;
+        case SCTP_SHUTDOWN_COMP:
+          LOGE("SCTP_SHUTDOWN_COMP");
+          sctp->connected = 0;
+          if (sctp->onclose) {
+            sctp->onclose(sctp->userdata);
+          }
+          break;
         default:
           break;
       }
@@ -603,4 +613,48 @@ void sctp_onopen(Sctp* sctp, void (*onopen)(void* userdata)) {
 
 void sctp_onclose(Sctp* sctp, void (*onclose)(void* userdata)) {
   sctp->onclose = onclose;
+}
+
+#define PPID_DCEP     50u
+#define DCEP_OPEN     0x03u
+#define DCEP_ACK      0x02u
+#define DCEP_TYPE_RELIABLE           0x00u
+
+int sctp_send_datachannel_open(Sctp* sctp, uint16_t sid, const char* label, const char* protocol) {
+  uint16_t label_len    = (uint16_t)strlen(label);
+  uint16_t protocol_len = (uint16_t)(protocol ? strlen(protocol) : 0);
+
+  // wire format (big-endian fields)
+  //  0: msg_type (1) = 0x03
+  //  1: channel_type (1) = 0x00 (reliable, ordered)
+  //  2: priority (2) = 0
+  //  4: reliability_param (4) = 0
+  //  8: label_len (2)
+  // 10: protocol_len (2)
+  // 12: label bytes
+  // 12+label_len: protocol bytes
+
+  const size_t hdr = 12;
+  size_t total = hdr + label_len + protocol_len;
+  uint8_t* p = (uint8_t*)malloc(total);
+  if (!p) return -1;
+
+  p[0] = DCEP_OPEN;
+  p[1] = DCEP_TYPE_RELIABLE;
+  p[2] = p[3] = 0;                         // priority
+  p[4] = p[5] = p[6] = p[7] = 0;           // reliability
+
+  // big-endian 16-bit lengths
+  p[8]  = (uint8_t)(label_len >> 8);
+  p[9]  = (uint8_t)(label_len & 0xFF);
+  p[10] = (uint8_t)(protocol_len >> 8);
+  p[11] = (uint8_t)(protocol_len & 0xFF);
+
+  memcpy(p + hdr, label, label_len);
+  if (protocol_len) memcpy(p + hdr + label_len, protocol, protocol_len);
+
+  // send with PPID = 50 (DCEP), on chosen SID, ordered+reliable
+  int r = sctp_outgoing_data(sctp, (char*)p, total, DATA_CHANNEL_PPID_CONTROL, sid);
+  free(p);
+  return r;
 }

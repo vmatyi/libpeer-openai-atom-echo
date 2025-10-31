@@ -173,4 +173,6 @@ void sctp_onopen(Sctp* sctp, void (*onopen)(void* userdata));
 
 void sctp_onclose(Sctp* sctp, void (*onclose)(void* userdata));
 
+int sctp_send_datachannel_open(Sctp* sctp, uint16_t sid, const char* label, const char* protocol);
+
 #endif  // SCTP_H_
