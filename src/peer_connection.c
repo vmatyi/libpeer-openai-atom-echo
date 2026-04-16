@@ -82,6 +82,7 @@ static void peer_connection_write_u32(uint8_t* dst, uint32_t value) {
 static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void* user_data) {
   PeerConnection* pc = (PeerConnection*)user_data;
   int protected_size = (int)size;
+#if LIBPEER_PACKET_TRACE
   unsigned packet_no = peer_rtp_tx_count + 1;
   if (packet_no <= 12 || (packet_no % 250) == 0) {
     RtpHeader* header = (RtpHeader*)data;
@@ -92,6 +93,7 @@ static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void
          size > sizeof(RtpHeader) ? (unsigned)(size - sizeof(RtpHeader)) : 0,
          size > sizeof(RtpHeader) ? data[sizeof(RtpHeader)] : 0);
   }
+#endif
   dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, &protected_size);
   peer_rtp_tx_count++;
   if (protected_size <= 0) {
@@ -100,9 +102,14 @@ static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void
   }
 
   int sent = agent_send(&pc->agent, data, protected_size);
-  if (peer_rtp_tx_count <= 12 || (peer_rtp_tx_count % 250) == 0 || sent < 0) {
+  if (sent < 0) {
+    LOGW("Peer RTP tx #%u original_len=%u protected_len=%d agent_send=%d",
+         peer_rtp_tx_count, (unsigned)size, protected_size, sent);
+#if LIBPEER_PACKET_TRACE
+  } else if (peer_rtp_tx_count <= 12 || (peer_rtp_tx_count % 250) == 0) {
     LOGI("Peer RTP tx #%u original_len=%u protected_len=%d agent_send=%d",
          peer_rtp_tx_count, (unsigned)size, protected_size, sent);
+#endif
   }
 }
 
@@ -167,19 +174,30 @@ static void peer_connection_send_rtcp_rr(PeerConnection* pc) {
   }
 
   sent = agent_send(&pc->agent, packet, protected_size);
-  if (peer_rtcp_tx_count <= 12 || sent < 0) {
+  if (sent < 0) {
+    LOGW("Peer RTCP tx RR #%u original_len=%d protected_len=%d agent_send=%d local_ssrc=%lu remote_ssrc=%lu ext_seq=%lu",
+         peer_rtcp_tx_count, packet_size, protected_size, sent,
+         (unsigned long)pc->artp_encoder.ssrc, (unsigned long)pc->remote_assrc,
+         (unsigned long)(pc->remote_audio_seq_cycles + pc->remote_audio_max_seq));
+#if LIBPEER_PACKET_TRACE
+  } else if (peer_rtcp_tx_count <= 12) {
     LOGI("Peer RTCP tx RR #%u original_len=%d protected_len=%d agent_send=%d local_ssrc=%lu remote_ssrc=%lu ext_seq=%lu",
          peer_rtcp_tx_count, packet_size, protected_size, sent,
          (unsigned long)pc->artp_encoder.ssrc, (unsigned long)pc->remote_assrc,
          (unsigned long)(pc->remote_audio_seq_cycles + pc->remote_audio_max_seq));
+#endif
   }
 }
 
 static void peer_connection_send_ice_consent(PeerConnection* pc) {
   int sent = agent_send_binding_request(&pc->agent);
   peer_ice_consent_tx_count++;
-  if (peer_ice_consent_tx_count <= 12 || sent < 0) {
+  if (sent < 0) {
+    LOGW("Peer ICE consent tx #%u sent=%d", peer_ice_consent_tx_count, sent);
+#if LIBPEER_PACKET_TRACE
+  } else if (peer_ice_consent_tx_count <= 12) {
     LOGI("Peer ICE consent tx #%u sent=%d", peer_ice_consent_tx_count, sent);
+#endif
   }
 }
 
@@ -692,15 +710,19 @@ int peer_connection_loop(PeerConnection* pc) {
         if (rtcp_probe(pc->agent_buf, pc->agent_ret)) {
           LOGD("Got RTCP packet");
           peer_rtcp_rx_count++;
+#if LIBPEER_PACKET_TRACE
           if (peer_rtcp_rx_count <= 12) {
             LOGI("Peer RTCP rx #%u encrypted_len=%d", peer_rtcp_rx_count, pc->agent_ret);
           }
+#endif
           dtls_srtp_decrypt_rtcp_packet(&pc->dtls_srtp, pc->agent_buf, &pc->agent_ret);
           if (pc->agent_ret > 0) {
+#if LIBPEER_PACKET_TRACE
             if (peer_rtcp_rx_count <= 12) {
               LOGI("Peer RTCP rx #%u decrypted_len=%d type=%u",
                    peer_rtcp_rx_count, pc->agent_ret, pc->agent_buf[1]);
             }
+#endif
             peer_connection_incoming_rtcp(pc, pc->agent_buf, pc->agent_ret);
           }
 
@@ -710,6 +732,7 @@ int peer_connection_loop(PeerConnection* pc) {
 
           if (ret > 0) {
             peer_dtls_app_count++;
+#if LIBPEER_PACKET_TRACE
             if (peer_dtls_app_count <= 24) {
               LOGI("Peer DTLS app data #%u len=%d first=%02x %02x %02x %02x",
                    peer_dtls_app_count, ret, pc->temp_buf[0],
@@ -717,29 +740,36 @@ int peer_connection_loop(PeerConnection* pc) {
                    ret > 2 ? pc->temp_buf[2] : 0,
                    ret > 3 ? pc->temp_buf[3] : 0);
             }
+#endif
             sctp_incoming_data(&pc->sctp, (char*)pc->temp_buf, ret);
           } else if (ret < 0 && peer_dtls_app_count <= 24) {
+#if LIBPEER_PACKET_TRACE
             LOGW("Peer DTLS app read returned %d", ret);
+#endif
           }
 
         } else if (rtp_packet_validate(pc->agent_buf, pc->agent_ret)) {
           LOGD("Got RTP packet");
 
           peer_rtp_rx_count++;
+#if LIBPEER_PACKET_TRACE
           if (peer_rtp_rx_count <= 12) {
             LOGI("Peer RTP rx #%u encrypted_len=%d", peer_rtp_rx_count, pc->agent_ret);
           }
+#endif
           dtls_srtp_decrypt_rtp_packet(&pc->dtls_srtp, pc->agent_buf, &pc->agent_ret);
           if (pc->agent_ret <= 0) {
             break;
           }
 
           ssrc = rtp_get_ssrc(pc->agent_buf);
+#if LIBPEER_PACKET_TRACE
           if (peer_rtp_rx_count <= 12) {
             LOGI("Peer RTP rx #%u decrypted_len=%d ssrc=%lu expected_audio=%lu expected_video=%lu",
                  peer_rtp_rx_count, pc->agent_ret, (unsigned long)ssrc,
                  (unsigned long)pc->remote_assrc, (unsigned long)pc->remote_vssrc);
           }
+#endif
           if (ssrc == pc->remote_assrc) {
             peer_connection_update_remote_audio_seq(pc, pc->agent_buf, pc->agent_ret);
             rtp_decoder_decode(&pc->artp_decoder, pc->agent_buf, pc->agent_ret);

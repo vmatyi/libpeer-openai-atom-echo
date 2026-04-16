@@ -502,8 +502,10 @@ void dtls_srtp_decrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* byt
   if (ret != srtp_err_status_ok) {
     LOGE("SRTP rx RTP unprotect failed ret=%d before=%d", ret, before);
     *bytes = 0;
+#if LIBPEER_PACKET_TRACE
   } else if (srtp_rtp_in_count <= 12) {
     LOGI("SRTP rx RTP #%u unprotect before=%d after=%d", srtp_rtp_in_count, before, *bytes);
+#endif
   }
 }
 
@@ -514,8 +516,10 @@ void dtls_srtp_decrypt_rtcp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* by
   if (ret != srtp_err_status_ok) {
     LOGE("SRTP rx RTCP unprotect failed ret=%d before=%d", ret, before);
     *bytes = 0;
+#if LIBPEER_PACKET_TRACE
   } else if (srtp_rtcp_in_count <= 12) {
     LOGI("SRTP rx RTCP #%u unprotect before=%d after=%d", srtp_rtcp_in_count, before, *bytes);
+#endif
   }
 }
 
@@ -526,8 +530,10 @@ void dtls_srtp_encrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* byt
   if (ret != srtp_err_status_ok) {
     LOGE("SRTP tx RTP protect failed ret=%d before=%d", ret, before);
     *bytes = 0;
+#if LIBPEER_PACKET_TRACE
   } else if (srtp_rtp_out_count <= 12 || (srtp_rtp_out_count % 250) == 0) {
     LOGI("SRTP tx RTP #%u protect before=%d after=%d", srtp_rtp_out_count, before, *bytes);
+#endif
   }
 }
 
@@ -538,7 +544,9 @@ void dtls_srtp_encrypt_rctp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* by
   if (ret != srtp_err_status_ok) {
     LOGE("SRTP tx RTCP protect failed ret=%d before=%d", ret, before);
     *bytes = 0;
+#if LIBPEER_PACKET_TRACE
   } else if (srtp_rtcp_out_count <= 12) {
     LOGI("SRTP tx RTCP #%u protect before=%d after=%d", srtp_rtcp_out_count, before, *bytes);
+#endif
   }
 }

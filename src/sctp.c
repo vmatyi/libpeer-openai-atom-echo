@@ -574,10 +574,12 @@ static int sctp_outgoing_data_cb(void* userdata, void* buf, size_t len, uint8_t 
 
 #if !CONFIG_USE_USRSCTP
   sctp_tx_packet_count++;
+#if LIBPEER_PACKET_TRACE
   if (sctp_tx_packet_count <= 24) {
     LOGI("SCTP tx packet #%u len=%u connected=%d", sctp_tx_packet_count, (unsigned)len, sctp->connected);
     sctp_log_bytes("SCTP tx packet", (const uint8_t*)buf, len);
   }
+#endif
 #endif
 
   dtls_srtp_write(sctp->dtls_srtp, buf, len);
@@ -611,12 +613,14 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
   uint8_t chunk_flags = 0x02;
 
   sctp_tx_user_message_count++;
+#if LIBPEER_PACKET_TRACE
   if (sctp_tx_user_message_count <= 12) {
     LOGI("SCTP tx user message #%u sid=%u ppid=%u(%s) len=%u payload_max=%u connected=%d tsn=%lu",
          sctp_tx_user_message_count, sid, ppid, sctp_ppid_name(ppid), (unsigned)len,
          (unsigned)payload_max, sctp->connected, (unsigned long)sctp->tsn);
     sctp_log_bytes("SCTP tx user message", (const uint8_t*)buf, len);
   }
+#endif
 
   packet->header.source_port = htons(sctp->local_port);
   packet->header.destination_port = htons(sctp->remote_port);
@@ -688,8 +692,9 @@ void sctp_parse_data_channel_open(Sctp* sctp, uint16_t sid, char* data, size_t l
     memcpy(label_str, label, label_length);
     label_str[label_length] = '\0';
 
-    // Log or process the DATA_CHANNEL_OPEN message
-    printf("DATA_CHANNEL_OPEN: Label=%s, sid=%d\n", label_str, sid);
+#if LIBPEER_PACKET_TRACE
+    LOGI("DATA_CHANNEL_OPEN label=%s sid=%d", label_str, sid);
+#endif
 
     // Add stream mapping
     sctp_add_stream_mapping(sctp, label_str, sid);
@@ -744,6 +749,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
   }
 
   sctp_rx_packet_count++;
+#if LIBPEER_PACKET_TRACE
   if (sctp_rx_packet_count <= 16) {
     LOGI("SCTP rx packet #%u len=%u source=%u dest=%u vtag=0x%08lx connected=%d",
          sctp_rx_packet_count, (unsigned)len, ntohs(in_packet->header.source_port),
@@ -751,6 +757,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
          (unsigned long)ntohl(in_packet->header.verification_tag), sctp->connected);
     sctp_log_bytes("SCTP rx packet", (const uint8_t*)buf, len);
   }
+#endif
 
   // prepare outgoing packet
   memset(sctp->buf, 0, sizeof(sctp->buf));
@@ -764,6 +771,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
     }
 
     sctp_rx_chunk_count++;
+#if LIBPEER_PACKET_TRACE
     if (sctp_rx_chunk_count <= 32 ||
         chunk_common->type == SCTP_HEARTBEAT ||
         chunk_common->type == SCTP_HEARTBEAT_ACK ||
@@ -778,18 +786,22 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
            sctp_rx_chunk_count, chunk_common->type, sctp_chunk_type_name(chunk_common->type),
            chunk_common->flags, chunk_length, (unsigned)len, (unsigned)pos, sctp->connected);
     }
+#endif
 
     int notify_open = 0;
     switch (chunk_common->type) {
       case SCTP_DATA: {
         SctpDataChunk* data_chunk = (SctpDataChunk*)(buf + pos);
         SctpSackChunk* sack_chunk = (SctpSackChunk*)out_packet->chunks;
+#if LIBPEER_PACKET_TRACE
         uint32_t ppid = ntohl(data_chunk->ppid);
         uint16_t data_len = ntohs(data_chunk->length);
         uint16_t sid = ntohs(data_chunk->sid);
         uint8_t first_data_byte = data_len > sizeof(SctpDataChunk) ? data_chunk->data[0] : 0;
+#endif
 
         sctp_rx_data_count++;
+#if LIBPEER_PACKET_TRACE
         if (sctp_rx_data_count <= 24) {
           LOGI("SCTP rx DATA #%u tsn=%lu sid=%u ssn=%u flags=0x%02x ppid=%lu(%s) data_len=%u first=0x%02x",
                sctp_rx_data_count, (unsigned long)ntohl(data_chunk->tsn), sid,
@@ -798,6 +810,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         }
 
         LOGD("SCTP_DATA. ppid = %ld, data = %.2x", ppid, first_data_byte);
+#endif
         sctp_queue_data_chunk(sctp, data_chunk);
         sctp_process_ready_data(sctp);
         length = sctp_build_sack(sctp, sack_chunk);
@@ -918,7 +931,9 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         break;
       }
       case SCTP_HEARTBEAT: {
+#if LIBPEER_PACKET_TRACE
         LOGI("SCTP_HEARTBEAT received; replying with HEARTBEAT_ACK");
+#endif
         memcpy(out_packet->chunks, chunk_common, chunk_length);
         SctpChunkCommon* heartbeat_ack = (SctpChunkCommon*)out_packet->chunks;
         heartbeat_ack->type = SCTP_HEARTBEAT_ACK;
@@ -926,7 +941,9 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         length = chunk_length + sizeof(SctpHeader);
       } break;
       case SCTP_HEARTBEAT_ACK:
+#if LIBPEER_PACKET_TRACE
         LOGI("SCTP_HEARTBEAT_ACK received");
+#endif
         break;
       case SCTP_FORWARD_TSN: {
         SctpSackChunk* sack_chunk = (SctpSackChunk*)out_packet->chunks;
@@ -947,8 +964,10 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         length = sctp_build_sack(sctp, sack_chunk);
       } break;
       case SCTP_AUTH:
+#if LIBPEER_PACKET_TRACE
         LOGI("SCTP_AUTH chunk received len=%u; authentication is not validated in minimal SCTP backend",
              chunk_length);
+#endif
         break;
       case SCTP_ABORT:
         LOGE("SCTP_ABORT received flags=0x%02x chunk_len=%u packet_len=%u connected=%d",
@@ -971,7 +990,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
              chunk_common->type, sctp_chunk_type_name(chunk_common->type), chunk_length);
         break;
       default:
-        LOGI("Unknown chunk type %d", chunk_common->type);
+        LOGW("Unknown chunk type %d", chunk_common->type);
         sctp_log_bytes("Unknown SCTP chunk", (const uint8_t*)chunk_common, chunk_length);
         length = 0;
         break;
@@ -986,6 +1005,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
       // padding 4
       length = (4 * ((length + 3) / 4));
       out_packet->header.checksum = sctp_get_checksum(sctp, sctp->buf, length);
+#if LIBPEER_PACKET_TRACE
       if (sctp_rx_chunk_count <= 32 ||
           chunk_common->type == SCTP_HEARTBEAT ||
           chunk_common->type == SCTP_FORWARD_TSN ||
@@ -997,6 +1017,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
              (unsigned long)ntohl(out_packet->header.verification_tag));
         sctp_log_bytes("SCTP tx response", (const uint8_t*)sctp->buf, length);
       }
+#endif
       dtls_srtp_write(sctp->dtls_srtp, sctp->buf, length);
       // sctp_outgoing_data_cb(sctp, sctp->buf, SCTP_MTU, 0, 0);
     }
