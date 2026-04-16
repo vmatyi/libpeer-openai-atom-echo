@@ -86,7 +86,7 @@ static int agent_socket_recv(Agent* agent, Address* addr, uint8_t* buf, int len)
   } else if (ret == 0) {
     // timeout
   } else {
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < sizeof(addr_type) / sizeof(addr_type[0]); i++) {
       if (FD_ISSET(agent->udp_sockets[i].fd, &rfds)) {
         memset(buf, 0, len);
         ret = udp_socket_recvfrom(&agent->udp_sockets[i], addr, buf, len);
@@ -111,8 +111,10 @@ static int agent_socket_recv_attempts(Agent* agent, Address* addr, uint8_t* buf,
 
 static int agent_socket_send(Agent* agent, Address* addr, const uint8_t* buf, int len) {
   switch (addr->family) {
+#if CONFIG_IPV6
     case AF_INET6:
       return udp_socket_sendto(&agent->udp_sockets[1], addr, buf, len);
+#endif
     case AF_INET:
     default:
       return udp_socket_sendto(&agent->udp_sockets[0], addr, buf, len);
