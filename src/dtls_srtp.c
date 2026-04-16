@@ -490,18 +490,55 @@ int dtls_srtp_probe(uint8_t* buf) {
   return (buf[0] == 0x17);
 }
 
+static unsigned srtp_rtp_in_count;
+static unsigned srtp_rtp_out_count;
+static unsigned srtp_rtcp_in_count;
+static unsigned srtp_rtcp_out_count;
+
 void dtls_srtp_decrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
-  srtp_unprotect(dtls_srtp->srtp_in, packet, bytes);
+  int before = *bytes;
+  srtp_err_status_t ret = srtp_unprotect(dtls_srtp->srtp_in, packet, bytes);
+  srtp_rtp_in_count++;
+  if (ret != srtp_err_status_ok) {
+    LOGE("SRTP rx RTP unprotect failed ret=%d before=%d", ret, before);
+    *bytes = 0;
+  } else if (srtp_rtp_in_count <= 12) {
+    LOGI("SRTP rx RTP #%u unprotect before=%d after=%d", srtp_rtp_in_count, before, *bytes);
+  }
 }
 
 void dtls_srtp_decrypt_rtcp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
-  srtp_unprotect_rtcp(dtls_srtp->srtp_in, packet, bytes);
+  int before = *bytes;
+  srtp_err_status_t ret = srtp_unprotect_rtcp(dtls_srtp->srtp_in, packet, bytes);
+  srtp_rtcp_in_count++;
+  if (ret != srtp_err_status_ok) {
+    LOGE("SRTP rx RTCP unprotect failed ret=%d before=%d", ret, before);
+    *bytes = 0;
+  } else if (srtp_rtcp_in_count <= 12) {
+    LOGI("SRTP rx RTCP #%u unprotect before=%d after=%d", srtp_rtcp_in_count, before, *bytes);
+  }
 }
 
 void dtls_srtp_encrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
-  srtp_protect(dtls_srtp->srtp_out, packet, bytes);
+  int before = *bytes;
+  srtp_err_status_t ret = srtp_protect(dtls_srtp->srtp_out, packet, bytes);
+  srtp_rtp_out_count++;
+  if (ret != srtp_err_status_ok) {
+    LOGE("SRTP tx RTP protect failed ret=%d before=%d", ret, before);
+    *bytes = 0;
+  } else if (srtp_rtp_out_count <= 12 || (srtp_rtp_out_count % 250) == 0) {
+    LOGI("SRTP tx RTP #%u protect before=%d after=%d", srtp_rtp_out_count, before, *bytes);
+  }
 }
 
 void dtls_srtp_encrypt_rctp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
-  srtp_protect_rtcp(dtls_srtp->srtp_out, packet, bytes);
+  int before = *bytes;
+  srtp_err_status_t ret = srtp_protect_rtcp(dtls_srtp->srtp_out, packet, bytes);
+  srtp_rtcp_out_count++;
+  if (ret != srtp_err_status_ok) {
+    LOGE("SRTP tx RTCP protect failed ret=%d before=%d", ret, before);
+    *bytes = 0;
+  } else if (srtp_rtcp_out_count <= 12) {
+    LOGI("SRTP tx RTCP #%u protect before=%d after=%d", srtp_rtcp_out_count, before, *bytes);
+  }
 }

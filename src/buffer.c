@@ -9,8 +9,17 @@
 Buffer* buffer_new(int size) {
   Buffer* rb;
   rb = (Buffer*)calloc(1, sizeof(Buffer));
+  if (!rb) {
+    LOGE("failed to allocate buffer descriptor size=%d", size);
+    return NULL;
+  }
 
   rb->data = (uint8_t*)calloc(1, size);
+  if (!rb->data) {
+    LOGE("failed to allocate buffer data size=%d", size);
+    free(rb);
+    return NULL;
+  }
   rb->size = size;
   rb->head = 0;
   rb->tail = 0;

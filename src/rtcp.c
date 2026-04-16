@@ -7,10 +7,12 @@
 
 int rtcp_probe(uint8_t* packet, size_t size) {
   if (size < 8)
-    return -1;
+    return 0;
 
-  RtpHeader* header = (RtpHeader*)packet;
-  return ((header->type >= 64) && (header->type < 96));
+  if ((packet[0] & 0xc0) != 0x80)
+    return 0;
+
+  return packet[1] >= RTCP_FIR && packet[1] <= RTCP_XR;
 }
 
 int rtcp_get_pli(uint8_t* packet, int len, uint32_t ssrc) {

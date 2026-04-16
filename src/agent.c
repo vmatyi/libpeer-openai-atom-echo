@@ -298,8 +298,22 @@ void agent_get_local_description(Agent* agent, char* description, int length) {
   LOGD("local description:\n%s", description);
 }
 
+static void agent_create_binding_request(Agent* agent, StunMessage* msg);
+
 int agent_send(Agent* agent, const uint8_t* buf, int len) {
   return agent_socket_send(agent, &agent->nominated_pair->remote->addr, buf, len);
+}
+
+int agent_send_binding_request(Agent* agent) {
+  StunMessage msg;
+
+  if (!agent->nominated_pair) {
+    return -1;
+  }
+
+  memset(&msg, 0, sizeof(msg));
+  agent_create_binding_request(agent, &msg);
+  return agent_socket_send(agent, &agent->nominated_pair->remote->addr, msg.buf, msg.size);
 }
 
 static void agent_create_binding_response(Agent* agent, StunMessage* msg, Address* addr) {

@@ -61,13 +61,23 @@ void sdp_append_pcmu(Sdp* sdp) {
 }
 
 void sdp_append_opus(Sdp* sdp) {
-  sdp_append(sdp, "m=audio 9 UDP/TLS/RTP/SAVP 111");
+  sdp_append(sdp, "m=audio 9 UDP/TLS/RTP/SAVPF 111");
+  sdp_append(sdp, "c=IN IP4 0.0.0.0");
+  sdp_append(sdp, "a=rtcp:9 IN IP4 0.0.0.0");
   sdp_append(sdp, "a=rtpmap:111 opus/48000/2");
+  sdp_append(sdp, "a=fmtp:111 minptime=10;useinbandfec=1");
+  sdp_append(sdp, "a=rtcp-fb:111 transport-cc");
+  sdp_append(sdp, "a=ptime:20");
+  sdp_append(sdp, "a=maxptime:20");
+  sdp_append(sdp, "a=msid:eve-audio eve-audio-track");
   sdp_append(sdp, "a=ssrc:6 cname:webrtc-opus");
+  sdp_append(sdp, "a=ssrc:6 msid:eve-audio eve-audio-track");
+  sdp_append(sdp, "a=ssrc:6 mslabel:eve-audio");
+  sdp_append(sdp, "a=ssrc:6 label:eve-audio-track");
   sdp_append(sdp, "a=sendrecv");
   sdp_append(sdp, "a=mid:audio");
-  sdp_append(sdp, "c=IN IP4 0.0.0.0");
   sdp_append(sdp, "a=rtcp-mux");
+  sdp_append(sdp, "a=rtcp-rsize");
 }
 
 void sdp_append_datachannel(Sdp* sdp) {
@@ -84,7 +94,7 @@ void sdp_create(Sdp* sdp, int b_video, int b_audio, int b_datachannel) {
   sdp_append(sdp, "o=- 1495799811084970 1495799811084970 IN IP4 0.0.0.0");
   sdp_append(sdp, "s=-");
   sdp_append(sdp, "t=0 0");
-  sdp_append(sdp, "a=msid-semantic: iot");
+  sdp_append(sdp, "a=msid-semantic: WMS *");
 #if ICE_LITE
   sdp_append(sdp, "a=ice-lite");
 #endif

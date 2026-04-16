@@ -8,6 +8,489 @@
 #include <usrsctp.h>
 #endif
 
+#if !CONFIG_USE_USRSCTP
+static unsigned sctp_rx_packet_count;
+static unsigned sctp_rx_chunk_count;
+static unsigned sctp_rx_data_count;
+static unsigned sctp_tx_packet_count;
+static unsigned sctp_tx_user_message_count;
+
+static const char* sctp_chunk_type_name(uint8_t type) {
+  switch (type) {
+    case SCTP_DATA:
+      return "DATA";
+    case SCTP_INIT:
+      return "INIT";
+    case SCTP_INIT_ACK:
+      return "INIT_ACK";
+    case SCTP_SACK:
+      return "SACK";
+    case SCTP_HEARTBEAT:
+      return "HEARTBEAT";
+    case SCTP_HEARTBEAT_ACK:
+      return "HEARTBEAT_ACK";
+    case SCTP_ABORT:
+      return "ABORT";
+    case SCTP_SHUTDOWN:
+      return "SHUTDOWN";
+    case SCTP_SHUTDOWN_ACK:
+      return "SHUTDOWN_ACK";
+    case SCTP_ERROR:
+      return "ERROR";
+    case SCTP_COOKIE_ECHO:
+      return "COOKIE_ECHO";
+    case SCTP_COOKIE_ACK:
+      return "COOKIE_ACK";
+    case SCTP_ECNE:
+      return "ECNE";
+    case SCTP_CWR:
+      return "CWR";
+    case SCTP_SHUTDOWN_COMPLETE:
+      return "SHUTDOWN_COMPLETE";
+    case SCTP_AUTH:
+      return "AUTH";
+    case SCTP_ASCONF_ACK:
+      return "ASCONF_ACK";
+    case SCTP_ASCONF:
+      return "ASCONF";
+    case SCTP_FORWARD_TSN:
+      return "FORWARD_TSN";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+static const char* sctp_ppid_name(uint32_t ppid) {
+  switch (ppid) {
+    case DATA_CHANNEL_PPID_CONTROL:
+      return "CONTROL";
+    case DATA_CHANNEL_PPID_DOMSTRING:
+      return "DOMSTRING";
+    case DATA_CHANNEL_PPID_BINARY:
+      return "BINARY";
+    case DATA_CHANNEL_PPID_DOMSTRING_PARTIAL:
+      return "DOMSTRING_PARTIAL";
+    case DATA_CHANNEL_PPID_BINARY_PARTIAL:
+      return "BINARY_PARTIAL";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+static void sctp_log_bytes(const char* label, const uint8_t* data, size_t len) {
+  const size_t dump_len = len < 20 ? len : 20;
+  char hex[3 * 20 + 1];
+  char* out = hex;
+
+  for (size_t i = 0; i < dump_len; i++) {
+    snprintf(out, 4, "%02x ", data[i]);
+    out += 3;
+  }
+  *out = '\0';
+
+  LOGI("%s first %u/%u bytes: %s", label, (unsigned)dump_len, (unsigned)len, hex);
+}
+
+static void sctp_log_abort_causes(SctpChunkCommon* abort_chunk) {
+  uint16_t chunk_length = ntohs(abort_chunk->length);
+  size_t pos = sizeof(SctpChunkCommon);
+
+  if (chunk_length <= sizeof(SctpChunkCommon)) {
+    LOGE("SCTP_ABORT has no cause parameters");
+    return;
+  }
+
+  while (pos + 4 <= chunk_length) {
+    uint8_t* cause = (uint8_t*)abort_chunk + pos;
+    uint16_t cause_code = ntohs(*(uint16_t*)cause);
+    uint16_t cause_length = ntohs(*(uint16_t*)(cause + 2));
+
+    LOGE("SCTP_ABORT cause code=%u length=%u", cause_code, cause_length);
+    if (cause_length < 4 || pos + cause_length > chunk_length) {
+      sctp_log_bytes("SCTP_ABORT malformed cause", cause, chunk_length - pos);
+      break;
+    }
+    sctp_log_bytes("SCTP_ABORT cause", cause, cause_length);
+    pos += ALIGN32(cause_length);
+  }
+}
+
+void sctp_parse_data_channel_open(Sctp* sctp, uint16_t sid, char* data, size_t length);
+
+static int sctp_tsn_after(uint32_t a, uint32_t b) {
+  return (int32_t)(a - b) > 0;
+}
+
+static void sctp_set_remote_initial_tsn(Sctp* sctp, uint32_t initial_tsn) {
+  if (sctp->remote_tsn_initialized) {
+    return;
+  }
+
+  sctp->remote_cumulative_tsn = initial_tsn - 1;
+  sctp->remote_tsn_initialized = 1;
+  LOGI("SCTP remote initial_tsn=%lu cumulative_tsn=%lu",
+       (unsigned long)initial_tsn, (unsigned long)sctp->remote_cumulative_tsn);
+}
+
+static int sctp_mark_connected(Sctp* sctp, const char* reason) {
+  if (sctp->connected) {
+    return 0;
+  }
+
+  sctp->connected = 1;
+  LOGI("SCTP connected after %s", reason);
+  return 1;
+}
+
+static int sctp_should_notify_open(Sctp* sctp) {
+  if (!sctp->connected || sctp->open_notified) {
+    return 0;
+  }
+
+  sctp->open_notified = 1;
+  return 1;
+}
+
+static void sctp_rx_reassembly_reset(Sctp* sctp) {
+  memset(&sctp->rx_reassembly, 0, sizeof(sctp->rx_reassembly));
+}
+
+static void sctp_deliver_message(Sctp* sctp, uint16_t sid, uint32_t ppid, const uint8_t* data, size_t len) {
+  switch (ppid) {
+    case DATA_CHANNEL_PPID_CONTROL:
+      if (len > 0) {
+        sctp_parse_data_channel_open(sctp, sid, (char*)data, len);
+      }
+      break;
+
+    case DATA_CHANNEL_PPID_DOMSTRING:
+    case DATA_CHANNEL_PPID_BINARY:
+    case DATA_CHANNEL_PPID_DOMSTRING_PARTIAL:
+    case DATA_CHANNEL_PPID_BINARY_PARTIAL:
+      if (sctp->onmessage) {
+        if (len > SCTP_RX_REASSEMBLY_MAX) {
+          LOGE("SCTP datachannel message too large len=%u max=%u ppid=%lu(%s)",
+               (unsigned)len, SCTP_RX_REASSEMBLY_MAX, (unsigned long)ppid, sctp_ppid_name(ppid));
+          return;
+        }
+        memcpy(sctp->rx_delivery, data, len);
+        sctp->rx_delivery[len] = '\0';
+        sctp->onmessage(sctp->rx_delivery, len, sctp->userdata, sid);
+      }
+      break;
+
+    default:
+      LOGW("SCTP dropping unsupported PPID %lu(%s) len=%u",
+           (unsigned long)ppid, sctp_ppid_name(ppid), (unsigned)len);
+      break;
+  }
+}
+
+static int sctp_rx_reassembly_append(Sctp* sctp, const uint8_t* data, size_t len) {
+  if (sctp->rx_reassembly.len + len > SCTP_RX_REASSEMBLY_MAX) {
+    LOGE("SCTP fragmented message too large current=%u add=%u max=%u",
+         (unsigned)sctp->rx_reassembly.len, (unsigned)len, SCTP_RX_REASSEMBLY_MAX);
+    sctp_rx_reassembly_reset(sctp);
+    return -1;
+  }
+
+  memcpy(sctp->rx_reassembly.data + sctp->rx_reassembly.len, data, len);
+  sctp->rx_reassembly.len += len;
+  return 0;
+}
+
+static int sctp_is_complete_user_message(uint32_t ppid, uint8_t flags) {
+  if ((flags & 0x03) != 0x03) {
+    return 0;
+  }
+
+  return ppid == DATA_CHANNEL_PPID_DOMSTRING ||
+         ppid == DATA_CHANNEL_PPID_BINARY ||
+         ppid == DATA_CHANNEL_PPID_DOMSTRING_PARTIAL ||
+         ppid == DATA_CHANNEL_PPID_BINARY_PARTIAL;
+}
+
+static void sctp_process_ordered_data_chunk(Sctp* sctp,
+                                            uint16_t sid,
+                                            uint16_t ssn,
+                                            uint32_t ppid,
+                                            uint8_t flags,
+                                            const uint8_t* data,
+                                            size_t len) {
+  const int is_begin = (flags & 0x02) != 0;
+  const int is_end = (flags & 0x01) != 0;
+
+  if (is_begin && is_end) {
+    sctp_deliver_message(sctp, sid, ppid, data, len);
+    return;
+  }
+
+  if (is_begin) {
+    if (sctp->rx_reassembly.active) {
+      LOGW("SCTP replacing incomplete fragmented message sid=%u ssn=%u len=%u",
+           sctp->rx_reassembly.sid, sctp->rx_reassembly.ssn, (unsigned)sctp->rx_reassembly.len);
+    }
+    sctp_rx_reassembly_reset(sctp);
+    sctp->rx_reassembly.active = 1;
+    sctp->rx_reassembly.sid = sid;
+    sctp->rx_reassembly.ssn = ssn;
+    sctp->rx_reassembly.ppid = ppid;
+    sctp_rx_reassembly_append(sctp, data, len);
+    return;
+  }
+
+  if (!sctp->rx_reassembly.active ||
+      sctp->rx_reassembly.sid != sid ||
+      sctp->rx_reassembly.ssn != ssn ||
+      sctp->rx_reassembly.ppid != ppid) {
+    LOGW("SCTP dropping fragment without matching start sid=%u ssn=%u ppid=%lu(%s) flags=0x%02x len=%u",
+         sid, ssn, (unsigned long)ppid, sctp_ppid_name(ppid), flags, (unsigned)len);
+    return;
+  }
+
+  if (sctp_rx_reassembly_append(sctp, data, len) < 0) {
+    return;
+  }
+
+  if (is_end) {
+    sctp_deliver_message(sctp, sid, ppid, sctp->rx_reassembly.data, sctp->rx_reassembly.len);
+    sctp_rx_reassembly_reset(sctp);
+  }
+}
+
+static SctpRxQueuedData* sctp_find_queued_tsn(Sctp* sctp, uint32_t tsn) {
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    if (sctp->rx_queue[i].used && sctp->rx_queue[i].tsn == tsn) {
+      return &sctp->rx_queue[i];
+    }
+  }
+  return NULL;
+}
+
+static void sctp_rx_queue_clear_slot(Sctp* sctp, SctpRxQueuedData* slot) {
+  if (!slot || !slot->used) {
+    return;
+  }
+
+  if (slot->data) {
+    if (sctp->rx_queue_bytes >= slot->len) {
+      sctp->rx_queue_bytes -= slot->len;
+    } else {
+      sctp->rx_queue_bytes = 0;
+    }
+    free(slot->data);
+  }
+  memset(slot, 0, sizeof(*slot));
+}
+
+static void sctp_rx_queue_reset(Sctp* sctp) {
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    sctp_rx_queue_clear_slot(sctp, &sctp->rx_queue[i]);
+  }
+  sctp->rx_queue_bytes = 0;
+}
+
+static SctpRxQueuedData* sctp_find_queue_slot_for_tsn(Sctp* sctp, uint32_t tsn) {
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    if (!sctp->rx_queue[i].used) {
+      return &sctp->rx_queue[i];
+    }
+  }
+
+  uint32_t incoming_distance = tsn - sctp->remote_cumulative_tsn;
+  int farthest_index = -1;
+  uint32_t farthest_distance = 0;
+
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    uint32_t distance = sctp->rx_queue[i].tsn - sctp->remote_cumulative_tsn;
+    if (farthest_index < 0 || sctp_tsn_after(distance, farthest_distance)) {
+      farthest_index = i;
+      farthest_distance = distance;
+    }
+  }
+
+  if (farthest_index >= 0 && incoming_distance < farthest_distance) {
+    LOGW("SCTP rx queue full; replacing far tsn=%lu distance=%lu with nearer tsn=%lu distance=%lu cumulative=%lu",
+         (unsigned long)sctp->rx_queue[farthest_index].tsn,
+         (unsigned long)farthest_distance,
+         (unsigned long)tsn,
+         (unsigned long)incoming_distance,
+         (unsigned long)sctp->remote_cumulative_tsn);
+    sctp_rx_queue_clear_slot(sctp, &sctp->rx_queue[farthest_index]);
+    return &sctp->rx_queue[farthest_index];
+  }
+
+  return NULL;
+}
+
+static void sctp_queue_data_chunk(Sctp* sctp, SctpDataChunk* data_chunk) {
+  uint16_t chunk_len = ntohs(data_chunk->length);
+  uint32_t tsn = ntohl(data_chunk->tsn);
+  size_t payload_len = chunk_len > sizeof(SctpDataChunk) ? chunk_len - sizeof(SctpDataChunk) : 0;
+
+  if (!sctp->remote_tsn_initialized) {
+    LOGW("SCTP DATA arrived before remote initial TSN; initializing from tsn=%lu",
+         (unsigned long)tsn);
+    sctp_set_remote_initial_tsn(sctp, tsn);
+  }
+
+  if (!sctp_tsn_after(tsn, sctp->remote_cumulative_tsn)) {
+    LOGW("SCTP duplicate/old DATA tsn=%lu cumulative=%lu",
+         (unsigned long)tsn, (unsigned long)sctp->remote_cumulative_tsn);
+    return;
+  }
+
+  if (payload_len > SCTP_RX_DATA_MAX) {
+    LOGE("SCTP DATA payload too large tsn=%lu payload=%u max=%u",
+         (unsigned long)tsn, (unsigned)payload_len, SCTP_RX_DATA_MAX);
+    return;
+  }
+
+  if (sctp_find_queued_tsn(sctp, tsn)) {
+    LOGW("SCTP duplicate queued DATA tsn=%lu", (unsigned long)tsn);
+    return;
+  }
+
+  uint16_t sid = ntohs(data_chunk->sid);
+  uint16_t ssn = ntohs(data_chunk->sqn);
+  uint32_t ppid = ntohl(data_chunk->ppid);
+  uint8_t flags = data_chunk->iube;
+  int complete_user_message = sctp_is_complete_user_message(ppid, flags);
+
+  SctpRxQueuedData* slot = sctp_find_queue_slot_for_tsn(sctp, tsn);
+  if (!slot) {
+    LOGW("SCTP rx queue full; dropping far tsn=%lu cumulative=%lu",
+         (unsigned long)tsn, (unsigned long)sctp->remote_cumulative_tsn);
+    return;
+  }
+
+  uint8_t* payload = NULL;
+  if (complete_user_message) {
+    sctp_deliver_message(sctp, sid, ppid, data_chunk->data, payload_len);
+  } else if (payload_len > 0) {
+    if (sctp->rx_queue_bytes + payload_len > SCTP_RX_QUEUE_BYTES_MAX) {
+      LOGE("SCTP rx queue byte budget full; dropping tsn=%lu payload=%u queued_bytes=%u max=%u slots=%u",
+           (unsigned long)tsn, (unsigned)payload_len,
+           (unsigned)sctp->rx_queue_bytes, SCTP_RX_QUEUE_BYTES_MAX, SCTP_RX_QUEUE_SIZE);
+      return;
+    }
+    payload = (uint8_t*)malloc(payload_len);
+    if (!payload) {
+      LOGE("SCTP rx queue payload allocation failed tsn=%lu payload=%u queued_bytes=%u slots=%u",
+           (unsigned long)tsn, (unsigned)payload_len,
+           (unsigned)sctp->rx_queue_bytes, SCTP_RX_QUEUE_SIZE);
+      return;
+    }
+    memcpy(payload, data_chunk->data, payload_len);
+  }
+
+  slot->used = 1;
+  slot->tsn = tsn;
+  slot->sid = sid;
+  slot->ssn = ssn;
+  slot->ppid = ppid;
+  slot->flags = flags;
+  slot->delivered = complete_user_message;
+  slot->len = complete_user_message ? 0 : payload_len;
+  slot->data = payload;
+  sctp->rx_queue_bytes += slot->len;
+}
+
+static void sctp_process_ready_data(Sctp* sctp) {
+  while (1) {
+    uint32_t next_tsn = sctp->remote_cumulative_tsn + 1;
+    SctpRxQueuedData* queued = sctp_find_queued_tsn(sctp, next_tsn);
+    if (!queued) {
+      return;
+    }
+
+    if (!queued->delivered) {
+      sctp_process_ordered_data_chunk(sctp, queued->sid, queued->ssn, queued->ppid,
+                                      queued->flags, queued->data, queued->len);
+    }
+    sctp_rx_queue_clear_slot(sctp, queued);
+    sctp->remote_cumulative_tsn = next_tsn;
+  }
+}
+
+static void sctp_advance_cumulative_tsn(Sctp* sctp, uint32_t new_cumulative_tsn, const char* reason) {
+  if (!sctp_tsn_after(new_cumulative_tsn, sctp->remote_cumulative_tsn)) {
+    LOGW("SCTP ignoring %s cumulative_tsn=%lu current=%lu",
+         reason, (unsigned long)new_cumulative_tsn, (unsigned long)sctp->remote_cumulative_tsn);
+    return;
+  }
+
+  LOGW("SCTP advancing cumulative TSN by %s from %lu to %lu",
+       reason, (unsigned long)sctp->remote_cumulative_tsn, (unsigned long)new_cumulative_tsn);
+
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    if (sctp->rx_queue[i].used &&
+        !sctp_tsn_after(sctp->rx_queue[i].tsn, new_cumulative_tsn)) {
+      sctp_rx_queue_clear_slot(sctp, &sctp->rx_queue[i]);
+    }
+  }
+
+  sctp_rx_reassembly_reset(sctp);
+  sctp->remote_cumulative_tsn = new_cumulative_tsn;
+  sctp_process_ready_data(sctp);
+}
+
+static size_t sctp_build_sack(Sctp* sctp, SctpSackChunk* sack) {
+  uint16_t offsets[SCTP_RX_QUEUE_SIZE];
+  int offset_count = 0;
+
+  memset(sack, 0, sizeof(SctpSackChunk) + SCTP_RX_QUEUE_SIZE * 4);
+
+  for (int i = 0; i < SCTP_RX_QUEUE_SIZE; i++) {
+    if (!sctp->rx_queue[i].used || !sctp_tsn_after(sctp->rx_queue[i].tsn, sctp->remote_cumulative_tsn)) {
+      continue;
+    }
+
+    uint32_t offset = sctp->rx_queue[i].tsn - sctp->remote_cumulative_tsn;
+    if (offset == 0 || offset > 0xffff) {
+      continue;
+    }
+
+    int insert = offset_count;
+    while (insert > 0 && offsets[insert - 1] > (uint16_t)offset) {
+      offsets[insert] = offsets[insert - 1];
+      insert--;
+    }
+    offsets[insert] = (uint16_t)offset;
+    offset_count++;
+  }
+
+  uint16_t* blocks = (uint16_t*)sack->blocks;
+  int gap_count = 0;
+  int i = 0;
+  while (i < offset_count) {
+    uint16_t start = offsets[i];
+    uint16_t end = start;
+    i++;
+    while (i < offset_count && offsets[i] == (uint16_t)(end + 1)) {
+      end = offsets[i];
+      i++;
+    }
+    blocks[gap_count * 2] = htons(start);
+    blocks[gap_count * 2 + 1] = htons(end);
+    gap_count++;
+  }
+
+  sack->common.type = SCTP_SACK;
+  sack->common.flags = 0x00;
+  sack->common.length = htons(sizeof(SctpSackChunk) + gap_count * 4);
+  sack->cumulative_tsn_ack = htonl(sctp->remote_cumulative_tsn);
+  uint32_t remaining_window = sctp->rx_queue_bytes < SCTP_RX_QUEUE_BYTES_MAX
+                                  ? SCTP_RX_QUEUE_BYTES_MAX - sctp->rx_queue_bytes
+                                  : 0;
+  sack->a_rwnd = htonl(remaining_window);
+  sack->number_of_gap_ack_blocks = htons(gap_count);
+  sack->number_of_dup_tsns = 0;
+
+  return sizeof(SctpHeader) + ntohs(sack->common.length);
+}
+#endif
+
 static const uint32_t crc32c_table[256] = {
     0x00000000L, 0xF26B8303L, 0xE13B70F7L, 0x1350F3F4L,
     0xC79A971FL, 0x35F1141CL, 0x26A1E7E8L, 0xD4CA64EBL,
@@ -89,6 +572,14 @@ static uint32_t sctp_get_checksum(Sctp* sctp, const uint8_t* buf, size_t len) {
 static int sctp_outgoing_data_cb(void* userdata, void* buf, size_t len, uint8_t tos, uint8_t set_df) {
   Sctp* sctp = (Sctp*)userdata;
 
+#if !CONFIG_USE_USRSCTP
+  sctp_tx_packet_count++;
+  if (sctp_tx_packet_count <= 24) {
+    LOGI("SCTP tx packet #%u len=%u connected=%d", sctp_tx_packet_count, (unsigned)len, sctp->connected);
+    sctp_log_bytes("SCTP tx packet", (const uint8_t*)buf, len);
+  }
+#endif
+
   dtls_srtp_write(sctp->dtls_srtp, buf, len);
   return 0;
 }
@@ -117,18 +608,27 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
 
   SctpPacket* packet = (SctpPacket*)(sctp->buf);
   SctpDataChunk* chunk = (SctpDataChunk*)(packet->chunks);
+  uint8_t chunk_flags = 0x02;
+
+  sctp_tx_user_message_count++;
+  if (sctp_tx_user_message_count <= 12) {
+    LOGI("SCTP tx user message #%u sid=%u ppid=%u(%s) len=%u payload_max=%u connected=%d tsn=%lu",
+         sctp_tx_user_message_count, sid, ppid, sctp_ppid_name(ppid), (unsigned)len,
+         (unsigned)payload_max, sctp->connected, (unsigned long)sctp->tsn);
+    sctp_log_bytes("SCTP tx user message", (const uint8_t*)buf, len);
+  }
 
   packet->header.source_port = htons(sctp->local_port);
   packet->header.destination_port = htons(sctp->remote_port);
   packet->header.verification_tag = sctp->verification_tag;
 
   chunk->type = SCTP_DATA;
-  chunk->iube = 0x06;
-  chunk->sid = htons(0);
+  chunk->sid = htons(sid);
   chunk->sqn = htons(sqn++);
   chunk->ppid = htonl(ppid);
 
   while (len > payload_max) {
+    chunk->iube = chunk_flags;
     chunk->length = htons(payload_max + sizeof(SctpDataChunk));
     chunk->tsn = htonl(sctp->tsn++);
     memcpy(chunk->data, buf + pos, payload_max);
@@ -137,14 +637,14 @@ int sctp_outgoing_data(Sctp* sctp, char* buf, size_t len, SctpDataPpid ppid, uin
     packet->header.checksum = sctp_get_checksum(sctp, (const uint8_t*)sctp->buf, SCTP_MTU);
 
     sctp_outgoing_data_cb(sctp, sctp->buf, SCTP_MTU, 0, 0);
-    chunk->iube = 0x04;
+    chunk_flags = 0x00;
     len -= payload_max;
     pos += payload_max;
   }
 
   if (len > 0) {
+    chunk->iube = chunk_flags | 0x01;
     chunk->length = htons(len + sizeof(SctpDataChunk));
-    chunk->iube++;
     chunk->tsn = htonl(sctp->tsn++);
     memset(chunk->data, 0, payload_max);
     memcpy(chunk->data, buf + pos, len);
@@ -239,45 +739,68 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
 
   if (crc32c != sctp_get_checksum(sctp, (const uint8_t*)buf, len)) {
     LOGE("checksum error");
+    sctp_log_bytes("SCTP checksum error packet", (const uint8_t*)buf, len);
     return;
+  }
+
+  sctp_rx_packet_count++;
+  if (sctp_rx_packet_count <= 16) {
+    LOGI("SCTP rx packet #%u len=%u source=%u dest=%u vtag=0x%08lx connected=%d",
+         sctp_rx_packet_count, (unsigned)len, ntohs(in_packet->header.source_port),
+         ntohs(in_packet->header.destination_port),
+         (unsigned long)ntohl(in_packet->header.verification_tag), sctp->connected);
+    sctp_log_bytes("SCTP rx packet", (const uint8_t*)buf, len);
   }
 
   // prepare outgoing packet
   memset(sctp->buf, 0, sizeof(sctp->buf));
   while ((4 * (pos + 3) / 4) < len) {
+    length = 0;
     chunk_common = (SctpChunkCommon*)(buf + pos);
+    uint16_t chunk_length = ntohs(chunk_common->length);
+    if (chunk_length < sizeof(SctpChunkCommon) || pos + chunk_length > len) {
+      LOGE("Invalid SCTP chunk length %u", chunk_length);
+      break;
+    }
 
+    sctp_rx_chunk_count++;
+    if (sctp_rx_chunk_count <= 32 ||
+        chunk_common->type == SCTP_HEARTBEAT ||
+        chunk_common->type == SCTP_HEARTBEAT_ACK ||
+        chunk_common->type == SCTP_ABORT ||
+        chunk_common->type == SCTP_ERROR ||
+        chunk_common->type == SCTP_AUTH ||
+        chunk_common->type == SCTP_FORWARD_TSN ||
+        chunk_common->type == SCTP_SHUTDOWN ||
+        chunk_common->type == SCTP_SHUTDOWN_ACK ||
+        chunk_common->type == SCTP_SHUTDOWN_COMPLETE) {
+      LOGI("SCTP rx chunk #%u type=%u(%s) flags=0x%02x chunk_len=%u packet_len=%u pos=%u connected=%d",
+           sctp_rx_chunk_count, chunk_common->type, sctp_chunk_type_name(chunk_common->type),
+           chunk_common->flags, chunk_length, (unsigned)len, (unsigned)pos, sctp->connected);
+    }
+
+    int notify_open = 0;
     switch (chunk_common->type) {
       case SCTP_DATA: {
         SctpDataChunk* data_chunk = (SctpDataChunk*)(buf + pos);
         SctpSackChunk* sack_chunk = (SctpSackChunk*)out_packet->chunks;
+        uint32_t ppid = ntohl(data_chunk->ppid);
+        uint16_t data_len = ntohs(data_chunk->length);
+        uint16_t sid = ntohs(data_chunk->sid);
+        uint8_t first_data_byte = data_len > sizeof(SctpDataChunk) ? data_chunk->data[0] : 0;
 
-        sack_chunk->common.type = SCTP_SACK;
-        sack_chunk->common.flags = 0x00;
-        sack_chunk->common.length = htons(16);
-        sack_chunk->cumulative_tsn_ack = data_chunk->tsn;
-        sack_chunk->a_rwnd = htonl(0x02);
-        length = ntohs(sack_chunk->common.length) + sizeof(SctpHeader);
-
-        LOGD("SCTP_DATA. ppid = %ld, data = %.2x", ntohl(data_chunk->ppid), data_chunk->data[0]);
-        if (ntohl(data_chunk->ppid) == DATA_CHANNEL_PPID_CONTROL && data_chunk->data[0] == DATA_CHANNEL_OPEN) {
-          data_chunk = (SctpDataChunk*)sack_chunk->blocks;
-          data_chunk->type = SCTP_DATA;
-          data_chunk->iube = 0x03;
-          data_chunk->tsn = htonl(sctp->tsn++);
-          data_chunk->sid = htons(0);
-          data_chunk->sqn = htons(0);
-          data_chunk->ppid = htonl(DATA_CHANNEL_PPID_CONTROL);
-          data_chunk->length = htons(1 + sizeof(SctpDataChunk));
-          data_chunk->data[0] = DATA_CHANNEL_ACK;
-          length += ntohs(data_chunk->length);
-        } else if (ntohl(data_chunk->ppid) == DATA_CHANNEL_PPID_DOMSTRING) {
-          if (sctp->onmessage) {
-            sctp->onmessage((char*)data_chunk->data, ntohs(data_chunk->length) - sizeof(SctpDataChunk),
-                            sctp->userdata, ntohs(data_chunk->sid));
-          }
+        sctp_rx_data_count++;
+        if (sctp_rx_data_count <= 24) {
+          LOGI("SCTP rx DATA #%u tsn=%lu sid=%u ssn=%u flags=0x%02x ppid=%lu(%s) data_len=%u first=0x%02x",
+               sctp_rx_data_count, (unsigned long)ntohl(data_chunk->tsn), sid,
+               ntohs(data_chunk->sqn), data_chunk->iube, (unsigned long)ppid,
+               sctp_ppid_name(ppid), data_len, first_data_byte);
         }
-        pos = len;  // Do not handle other msg
+
+        LOGD("SCTP_DATA. ppid = %ld, data = %.2x", ppid, first_data_byte);
+        sctp_queue_data_chunk(sctp, data_chunk);
+        sctp_process_ready_data(sctp);
+        length = sctp_build_sack(sctp, sack_chunk);
       } break;
       case SCTP_INIT: {
         LOGD("SCTP_INIT");
@@ -285,6 +808,7 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         SctpInitChunk* init_chunk;
         init_chunk = (SctpInitChunk*)in_packet->chunks;
         sctp->verification_tag = init_chunk->initiate_tag;
+        sctp_set_remote_initial_tsn(sctp, ntohl(init_chunk->initial_tsn));
 
         SctpInitChunk* init_ack = (SctpInitChunk*)out_packet->chunks;
         init_ack->common.type = SCTP_INIT_ACK;
@@ -303,29 +827,36 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         *(uint32_t*)&param->value = htonl(0x02);
         length = ntohs(init_ack->common.length) + sizeof(SctpHeader);
 
-        if (!sctp->connected) {
-          sctp->connected = 1;
-          if (sctp->onopen) {
-            sctp->onopen(sctp->userdata);
-          }
-        }
+        sctp_mark_connected(sctp, "INIT");
       } break;
       case SCTP_INIT_ACK: {
         SctpInitChunk* init_ack = (SctpInitChunk*)in_packet->chunks;
         SctpCookieEchoChunk* cookie_echo = (SctpCookieEchoChunk*)out_packet->chunks;
         SctpChunkParam* param = NULL;
+        uint16_t init_ack_len = ntohs(init_ack->common.length);
         sctp->verification_tag = init_ack->initiate_tag;
-        int type;
+        sctp_set_remote_initial_tsn(sctp, ntohl(init_ack->initial_tsn));
         // find cookie
         uint8_t* cookie = NULL;
         cookie = (uint8_t*)&init_ack->param[0];
-        for (int i = 0; i < init_ack->common.length - 20; i += 2) {
-          type = ntohs(*(uint16_t*)&cookie[i]);
+        for (size_t i = 0; 20 + i + sizeof(SctpChunkParam) <= init_ack_len;) {
+          int type = ntohs(*(uint16_t*)&cookie[i]);
+          uint16_t param_len = ntohs(*(uint16_t*)&cookie[i + 2]);
+          if (param_len < sizeof(SctpChunkParam) || 20 + i + param_len > init_ack_len) {
+            break;
+          }
           // find cookie param
           if (type == 0x07) {
             param = (SctpChunkParam*)&cookie[i];
             break;
           }
+          i += ALIGN32(param_len);
+        }
+
+        if (!param) {
+          LOGE("SCTP INIT_ACK did not include a state cookie");
+          length = 0;
+          break;
         }
 
         cookie_echo->common.type = SCTP_COOKIE_ECHO;
@@ -336,12 +867,8 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         memcpy(cookie_echo->cookie, param->value, ntohs(param->length) - 4);
         length = ntohs(cookie_echo->common.length) + sizeof(SctpHeader);
 
-        if (!sctp->connected) {
-          sctp->connected = 1;
-          if (sctp->onopen) {
-            sctp->onopen(sctp->userdata);
-          }
-        }
+        sctp_mark_connected(sctp, "INIT_ACK");
+        notify_open = sctp_should_notify_open(sctp);
       } break;
       case SCTP_SACK:
 #if 0
@@ -381,19 +908,71 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
         common->type = SCTP_COOKIE_ACK;
         common->length = htons(4);
         length = ntohs(common->length) + sizeof(SctpHeader);
+        sctp_mark_connected(sctp, "COOKIE_ECHO");
+        notify_open = sctp_should_notify_open(sctp);
         pos = len;  // Do not handle other msg
       } break;
       case SCTP_COOKIE_ACK: {
+        sctp_mark_connected(sctp, "COOKIE_ACK");
+        notify_open = sctp_should_notify_open(sctp);
         break;
       }
+      case SCTP_HEARTBEAT: {
+        LOGI("SCTP_HEARTBEAT received; replying with HEARTBEAT_ACK");
+        memcpy(out_packet->chunks, chunk_common, chunk_length);
+        SctpChunkCommon* heartbeat_ack = (SctpChunkCommon*)out_packet->chunks;
+        heartbeat_ack->type = SCTP_HEARTBEAT_ACK;
+        heartbeat_ack->flags = 0x00;
+        length = chunk_length + sizeof(SctpHeader);
+      } break;
+      case SCTP_HEARTBEAT_ACK:
+        LOGI("SCTP_HEARTBEAT_ACK received");
+        break;
+      case SCTP_FORWARD_TSN: {
+        SctpSackChunk* sack_chunk = (SctpSackChunk*)out_packet->chunks;
+        if (chunk_length < sizeof(SctpChunkCommon) + sizeof(uint32_t)) {
+          LOGE("SCTP_FORWARD_TSN too short chunk_len=%u", chunk_length);
+          break;
+        }
+
+        SctpForwardTsnChunk* forward_tsn = (SctpForwardTsnChunk*)chunk_common;
+        uint32_t new_cumulative_tsn = ntohl(forward_tsn->new_cumulative_tsn);
+        unsigned skipped_streams = (chunk_length - sizeof(SctpChunkCommon) - sizeof(uint32_t)) / 4;
+
+        LOGW("SCTP_FORWARD_TSN received new_cumulative_tsn=%lu current=%lu skipped_streams=%u",
+             (unsigned long)new_cumulative_tsn,
+             (unsigned long)sctp->remote_cumulative_tsn,
+             skipped_streams);
+        sctp_advance_cumulative_tsn(sctp, new_cumulative_tsn, "FORWARD_TSN");
+        length = sctp_build_sack(sctp, sack_chunk);
+      } break;
+      case SCTP_AUTH:
+        LOGI("SCTP_AUTH chunk received len=%u; authentication is not validated in minimal SCTP backend",
+             chunk_length);
+        break;
       case SCTP_ABORT:
+        LOGE("SCTP_ABORT received flags=0x%02x chunk_len=%u packet_len=%u connected=%d",
+             chunk_common->flags, chunk_length, (unsigned)len, sctp->connected);
+        sctp_log_bytes("SCTP_ABORT chunk", (const uint8_t*)chunk_common, chunk_length);
+        sctp_log_abort_causes(chunk_common);
         sctp->connected = 0;
         if (sctp->onclose) {
           sctp->onclose(sctp->userdata);
         }
         break;
+      case SCTP_ERROR:
+        LOGE("SCTP_ERROR received flags=0x%02x chunk_len=%u", chunk_common->flags, chunk_length);
+        sctp_log_bytes("SCTP_ERROR chunk", (const uint8_t*)chunk_common, chunk_length);
+        break;
+      case SCTP_SHUTDOWN:
+      case SCTP_SHUTDOWN_ACK:
+      case SCTP_SHUTDOWN_COMPLETE:
+        LOGW("SCTP shutdown chunk received type=%u(%s) chunk_len=%u",
+             chunk_common->type, sctp_chunk_type_name(chunk_common->type), chunk_length);
+        break;
       default:
         LOGI("Unknown chunk type %d", chunk_common->type);
+        sctp_log_bytes("Unknown SCTP chunk", (const uint8_t*)chunk_common, chunk_length);
         length = 0;
         break;
     }
@@ -407,16 +986,30 @@ void sctp_incoming_data(Sctp* sctp, char* buf, size_t len) {
       // padding 4
       length = (4 * ((length + 3) / 4));
       out_packet->header.checksum = sctp_get_checksum(sctp, sctp->buf, length);
+      if (sctp_rx_chunk_count <= 32 ||
+          chunk_common->type == SCTP_HEARTBEAT ||
+          chunk_common->type == SCTP_FORWARD_TSN ||
+          chunk_common->type == SCTP_INIT ||
+          chunk_common->type == SCTP_INIT_ACK ||
+          chunk_common->type == SCTP_COOKIE_ECHO) {
+        LOGI("SCTP tx response to %s len=%u vtag=0x%08lx",
+             sctp_chunk_type_name(chunk_common->type), (unsigned)length,
+             (unsigned long)ntohl(out_packet->header.verification_tag));
+        sctp_log_bytes("SCTP tx response", (const uint8_t*)sctp->buf, length);
+      }
       dtls_srtp_write(sctp->dtls_srtp, sctp->buf, length);
       // sctp_outgoing_data_cb(sctp, sctp->buf, SCTP_MTU, 0, 0);
     }
-    pos += ntohs(chunk_common->length);
+    if (notify_open && sctp->onopen) {
+      sctp->onopen(sctp->userdata);
+    }
+    pos += 4 * ((chunk_length + 3) / 4);
   }
 #endif
 }
 
-static int sctp_handle_incoming_data(Sctp* sctp, char* data, size_t len, uint32_t ppid, uint16_t sid, int flags) {
 #if CONFIG_USE_USRSCTP
+static int sctp_handle_incoming_data(Sctp* sctp, char* data, size_t len, uint32_t ppid, uint16_t sid, int flags) {
   switch (ppid) {
     case DATA_CHANNEL_PPID_CONTROL:
       break;
@@ -435,11 +1028,8 @@ static int sctp_handle_incoming_data(Sctp* sctp, char* data, size_t len, uint32_
     default:
       break;
   }
-#endif
   return 0;
 }
-
-#if CONFIG_USE_USRSCTP
 
 static void sctp_process_notification(Sctp* sctp, union sctp_notification* notification, size_t len) {
   if (notification->sn_header.sn_length != (uint32_t)len) {
@@ -497,6 +1087,20 @@ int sctp_create_association(Sctp* sctp, DtlsSrtp* dtls_srtp) {
   sctp->local_port = 5000;
   sctp->remote_port = 5000;
   sctp->tsn = 1234;
+#if !CONFIG_USE_USRSCTP
+  sctp_rx_packet_count = 0;
+  sctp_rx_chunk_count = 0;
+  sctp_rx_data_count = 0;
+  sctp_tx_packet_count = 0;
+  sctp_tx_user_message_count = 0;
+  sctp->open_notified = 0;
+  sctp->remote_tsn_initialized = 0;
+  sctp->remote_cumulative_tsn = 0;
+  sctp_rx_queue_reset(sctp);
+  sctp_rx_reassembly_reset(sctp);
+  LOGI("SCTP association starting local_port=%d remote_port=%d initial_tsn=%lu sctp_mtu=%d config_mtu=%d",
+       sctp->local_port, sctp->remote_port, (unsigned long)sctp->tsn, SCTP_MTU, CONFIG_MTU);
+#endif
 #if CONFIG_USE_USRSCTP
   int ret = -1;
   usrsctp_init(0, sctp_outgoing_data_cb, NULL);
@@ -624,6 +1228,12 @@ int sctp_create_association(Sctp* sctp, DtlsSrtp* dtls_srtp) {
 }
 
 void sctp_destroy_association(Sctp* sctp) {
+#if !CONFIG_USE_USRSCTP
+  if (sctp) {
+    sctp_rx_queue_reset(sctp);
+    sctp_rx_reassembly_reset(sctp);
+  }
+#endif
 #if CONFIG_USE_USRSCTP
   if (sctp && sctp->sock) {
     usrsctp_shutdown(sctp->sock, SHUT_RDWR);

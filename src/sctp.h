@@ -143,6 +143,34 @@ typedef enum SctpDataPpid {
 
 #define SCTP_MAX_STREAMS 5
 
+#if !CONFIG_USE_USRSCTP
+#define SCTP_RX_QUEUE_SIZE 64
+#define SCTP_RX_DATA_MAX SCTP_MTU
+#define SCTP_RX_QUEUE_BYTES_MAX (16 * 1024)
+#define SCTP_RX_REASSEMBLY_MAX 4096
+
+typedef struct SctpRxQueuedData {
+  int used;
+  uint32_t tsn;
+  uint16_t sid;
+  uint16_t ssn;
+  uint32_t ppid;
+  uint8_t flags;
+  int delivered;
+  size_t len;
+  uint8_t* data;
+} SctpRxQueuedData;
+
+typedef struct SctpRxReassembly {
+  int active;
+  uint16_t sid;
+  uint16_t ssn;
+  uint32_t ppid;
+  size_t len;
+  uint8_t data[SCTP_RX_REASSEMBLY_MAX + 1];
+} SctpRxReassembly;
+#endif
+
 typedef struct {
   char label[32];  // Stream label
   uint16_t sid;    // Stream ID
@@ -160,6 +188,16 @@ typedef struct Sctp {
   Buffer** data_rb;
   int stream_count;
   SctpStreamEntry stream_table[SCTP_MAX_STREAMS];
+
+#if !CONFIG_USE_USRSCTP
+  int open_notified;
+  int remote_tsn_initialized;
+  uint32_t remote_cumulative_tsn;
+  size_t rx_queue_bytes;
+  SctpRxQueuedData rx_queue[SCTP_RX_QUEUE_SIZE];
+  SctpRxReassembly rx_reassembly;
+  char rx_delivery[SCTP_RX_REASSEMBLY_MAX + 1];
+#endif
 
   /* datachannel */
   void (*onmessage)(char* msg, size_t len, void* userdata, uint16_t sid);

@@ -14,6 +14,9 @@
 #include "sctp.h"
 #include "sdp.h"
 
+#define ICE_CONSENT_INTERVAL_MS 5000
+#define RTCP_RR_INTERVAL_MS 5000
+
 #define STATE_CHANGED(pc, curr_state)                                 \
   if (pc->oniceconnectionstatechange && pc->state != curr_state) {    \
     pc->oniceconnectionstatechange(curr_state, pc->config.user_data); \
@@ -51,12 +54,133 @@ struct PeerConnection {
 
   uint32_t remote_assrc;
   uint32_t remote_vssrc;
+  uint32_t last_ice_consent_time;
+  uint32_t last_rtcp_rr_time;
+  uint32_t remote_audio_seq_cycles;
+  uint16_t remote_audio_max_seq;
+  int remote_audio_seq_initialized;
 };
+
+static unsigned peer_rtp_tx_count;
+static unsigned peer_rtp_rx_count;
+static unsigned peer_rtcp_rx_count;
+static unsigned peer_rtcp_tx_count;
+static unsigned peer_ice_consent_tx_count;
+static unsigned peer_dtls_app_count;
+static unsigned peer_unknown_rx_count;
+
+static void peer_connection_write_u16(uint8_t* dst, uint16_t value) {
+  uint16_t net_value = htons(value);
+  memcpy(dst, &net_value, sizeof(net_value));
+}
+
+static void peer_connection_write_u32(uint8_t* dst, uint32_t value) {
+  uint32_t net_value = htonl(value);
+  memcpy(dst, &net_value, sizeof(net_value));
+}
 
 static void peer_connection_outgoing_rtp_packet(uint8_t* data, size_t size, void* user_data) {
   PeerConnection* pc = (PeerConnection*)user_data;
-  dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, (int*)&size);
-  agent_send(&pc->agent, data, size);
+  int protected_size = (int)size;
+  unsigned packet_no = peer_rtp_tx_count + 1;
+  if (packet_no <= 12 || (packet_no % 250) == 0) {
+    RtpHeader* header = (RtpHeader*)data;
+    LOGI("Peer RTP tx clear #%u pt=%u marker=%u seq=%u timestamp=%lu ssrc=%lu payload_len=%u first=0x%02x",
+         packet_no, data[1] & 0x7f, (data[1] & 0x80) ? 1 : 0,
+         ntohs(header->seq_number), (unsigned long)ntohl(header->timestamp),
+         (unsigned long)ntohl(header->ssrc),
+         size > sizeof(RtpHeader) ? (unsigned)(size - sizeof(RtpHeader)) : 0,
+         size > sizeof(RtpHeader) ? data[sizeof(RtpHeader)] : 0);
+  }
+  dtls_srtp_encrypt_rtp_packet(&pc->dtls_srtp, data, &protected_size);
+  peer_rtp_tx_count++;
+  if (protected_size <= 0) {
+    LOGE("Peer RTP tx #%u dropped after SRTP protect original_len=%u", peer_rtp_tx_count, (unsigned)size);
+    return;
+  }
+
+  int sent = agent_send(&pc->agent, data, protected_size);
+  if (peer_rtp_tx_count <= 12 || (peer_rtp_tx_count % 250) == 0 || sent < 0) {
+    LOGI("Peer RTP tx #%u original_len=%u protected_len=%d agent_send=%d",
+         peer_rtp_tx_count, (unsigned)size, protected_size, sent);
+  }
+}
+
+static void peer_connection_update_remote_audio_seq(PeerConnection* pc, const uint8_t* packet, int bytes) {
+  if (bytes < (int)sizeof(RtpHeader)) {
+    return;
+  }
+
+  const RtpHeader* header = (const RtpHeader*)packet;
+  uint16_t seq = ntohs(header->seq_number);
+
+  if (!pc->remote_audio_seq_initialized) {
+    pc->remote_audio_max_seq = seq;
+    pc->remote_audio_seq_initialized = 1;
+    return;
+  }
+
+  if (seq < pc->remote_audio_max_seq && (uint16_t)(pc->remote_audio_max_seq - seq) > 30000) {
+    pc->remote_audio_seq_cycles += 1u << 16;
+  }
+
+  if ((uint16_t)(seq - pc->remote_audio_max_seq) < 30000) {
+    pc->remote_audio_max_seq = seq;
+  }
+}
+
+static void peer_connection_send_rtcp_rr(PeerConnection* pc) {
+  uint8_t packet[64];
+  int packet_size;
+  int protected_size;
+  int sent;
+
+  if (pc->config.audio_codec == CODEC_NONE) {
+    return;
+  }
+
+  memset(packet, 0, sizeof(packet));
+
+  if (pc->remote_assrc) {
+    packet_size = 32;
+    packet[0] = 0x81;  // V=2, P=0, RC=1
+    packet[1] = RTCP_RR;
+    peer_connection_write_u16(packet + 2, 7);  // 32-bit words minus one
+    peer_connection_write_u32(packet + 4, pc->artp_encoder.ssrc);
+    peer_connection_write_u32(packet + 8, pc->remote_assrc);
+    peer_connection_write_u32(packet + 16, pc->remote_audio_seq_cycles + pc->remote_audio_max_seq);
+  } else {
+    packet_size = 8;
+    packet[0] = 0x80;  // V=2, P=0, RC=0
+    packet[1] = RTCP_RR;
+    peer_connection_write_u16(packet + 2, 1);  // 32-bit words minus one
+    peer_connection_write_u32(packet + 4, pc->artp_encoder.ssrc);
+  }
+
+  protected_size = packet_size;
+  dtls_srtp_encrypt_rctp_packet(&pc->dtls_srtp, packet, &protected_size);
+  peer_rtcp_tx_count++;
+  if (protected_size <= 0) {
+    LOGE("Peer RTCP tx RR #%u dropped after SRTP protect original_len=%d",
+         peer_rtcp_tx_count, packet_size);
+    return;
+  }
+
+  sent = agent_send(&pc->agent, packet, protected_size);
+  if (peer_rtcp_tx_count <= 12 || sent < 0) {
+    LOGI("Peer RTCP tx RR #%u original_len=%d protected_len=%d agent_send=%d local_ssrc=%lu remote_ssrc=%lu ext_seq=%lu",
+         peer_rtcp_tx_count, packet_size, protected_size, sent,
+         (unsigned long)pc->artp_encoder.ssrc, (unsigned long)pc->remote_assrc,
+         (unsigned long)(pc->remote_audio_seq_cycles + pc->remote_audio_max_seq));
+  }
+}
+
+static void peer_connection_send_ice_consent(PeerConnection* pc) {
+  int sent = agent_send_binding_request(&pc->agent);
+  peer_ice_consent_tx_count++;
+  if (peer_ice_consent_tx_count <= 12 || sent < 0) {
+    LOGI("Peer ICE consent tx #%u sent=%d", peer_ice_consent_tx_count, sent);
+  }
 }
 
 static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t len) {
@@ -158,11 +282,74 @@ void* peer_connection_get_sctp(PeerConnection* pc) {
   return &pc->sctp;
 }
 
+static int peer_connection_ensure_data_buffer(PeerConnection* pc) {
+#if (CONFIG_DATA_BUFFER_SIZE) > 0
+  if (pc->config.datachannel && !pc->data_rb) {
+    LOGI("Datachannel allocates heap size: %d", CONFIG_DATA_BUFFER_SIZE);
+    pc->data_rb = buffer_new(CONFIG_DATA_BUFFER_SIZE);
+    if (!pc->data_rb) {
+      LOGE("Failed to allocate datachannel buffer");
+      return -1;
+    }
+  }
+#endif
+  return 0;
+}
+
+static int peer_connection_ensure_audio_buffer(PeerConnection* pc) {
+#if (CONFIG_AUDIO_BUFFER_SIZE) > 0
+  if (pc->config.audio_codec && !pc->audio_rb) {
+    LOGI("Audio allocates heap size: %d", CONFIG_AUDIO_BUFFER_SIZE);
+    pc->audio_rb = buffer_new(CONFIG_AUDIO_BUFFER_SIZE);
+    if (!pc->audio_rb) {
+      LOGE("Failed to allocate audio buffer");
+      return -1;
+    }
+  }
+#endif
+  return 0;
+}
+
+static int peer_connection_ensure_video_buffer(PeerConnection* pc) {
+#if (CONFIG_VIDEO_BUFFER_SIZE) > 0
+  if (pc->config.video_codec && !pc->video_rb) {
+    LOGI("Video allocates heap size: %d", CONFIG_VIDEO_BUFFER_SIZE);
+    pc->video_rb = buffer_new(CONFIG_VIDEO_BUFFER_SIZE);
+    if (!pc->video_rb) {
+      LOGE("Failed to allocate video buffer");
+      return -1;
+    }
+  }
+#endif
+  return 0;
+}
+
+static int peer_connection_ensure_runtime_buffers(PeerConnection* pc) {
+  if (peer_connection_ensure_data_buffer(pc) < 0) {
+    return -1;
+  }
+  if (peer_connection_ensure_audio_buffer(pc) < 0) {
+    return -1;
+  }
+  if (peer_connection_ensure_video_buffer(pc) < 0) {
+    return -1;
+  }
+  return 0;
+}
+
 PeerConnection* peer_connection_create(PeerConfiguration* config) {
   PeerConnection* pc = calloc(1, sizeof(PeerConnection));
   if (!pc) {
     return NULL;
   }
+
+  peer_rtp_tx_count = 0;
+  peer_rtp_rx_count = 0;
+  peer_rtcp_rx_count = 0;
+  peer_rtcp_tx_count = 0;
+  peer_ice_consent_tx_count = 0;
+  peer_dtls_app_count = 0;
+  peer_unknown_rx_count = 0;
 
   memcpy(&pc->config, config, sizeof(PeerConfiguration));
 
@@ -170,18 +357,14 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
 
   memset(&pc->sctp, 0, sizeof(pc->sctp));
 
-  if (pc->config.datachannel) {
-#if (CONFIG_DATA_BUFFER_SIZE) > 0
-    LOGI("Datachannel allocates heap size: %d", CONFIG_DATA_BUFFER_SIZE);
-    pc->data_rb = buffer_new(CONFIG_DATA_BUFFER_SIZE);
-#endif
+  if (pc->config.datachannel && CONFIG_DATA_BUFFER_SIZE > 0) {
+    LOGI("Datachannel buffer allocation deferred: %d", CONFIG_DATA_BUFFER_SIZE);
   }
 
   if (pc->config.audio_codec) {
-#if (CONFIG_AUDIO_BUFFER_SIZE) > 0
-    LOGI("Audio allocates heap size: %d", CONFIG_AUDIO_BUFFER_SIZE);
-    pc->audio_rb = buffer_new(CONFIG_AUDIO_BUFFER_SIZE);
-#endif
+    if (CONFIG_AUDIO_BUFFER_SIZE > 0) {
+      LOGI("Audio buffer allocation deferred: %d", CONFIG_AUDIO_BUFFER_SIZE);
+    }
 
     rtp_encoder_init(&pc->artp_encoder, pc->config.audio_codec,
                      peer_connection_outgoing_rtp_packet, (void*)pc);
@@ -191,10 +374,9 @@ PeerConnection* peer_connection_create(PeerConfiguration* config) {
   }
 
   if (pc->config.video_codec) {
-#if (CONFIG_VIDEO_BUFFER_SIZE) > 0
-    LOGI("Video allocates heap size: %d", CONFIG_VIDEO_BUFFER_SIZE);
-    pc->video_rb = buffer_new(CONFIG_VIDEO_BUFFER_SIZE);
-#endif
+    if (CONFIG_VIDEO_BUFFER_SIZE > 0) {
+      LOGI("Video buffer allocation deferred: %d", CONFIG_VIDEO_BUFFER_SIZE);
+    }
     rtp_encoder_init(&pc->vrtp_encoder, pc->config.video_codec,
                      peer_connection_outgoing_rtp_packet, (void*)pc);
 
@@ -229,6 +411,9 @@ int peer_connection_send_audio(PeerConnection* pc, const uint8_t* buf, size_t le
     return -1;
   }
 #if (CONFIG_AUDIO_BUFFER_SIZE) > 0
+  if (peer_connection_ensure_audio_buffer(pc) < 0) {
+    return -1;
+  }
   return buffer_push_tail(pc->audio_rb, buf, len);
 #else
   return rtp_encoder_encode(&pc->artp_encoder, buf, len);
@@ -241,6 +426,9 @@ int peer_connection_send_video(PeerConnection* pc, const uint8_t* buf, size_t le
     return -1;
   }
 #if (CONFIG_VIDEO_BUFFER_SIZE) > 0
+  if (peer_connection_ensure_video_buffer(pc) < 0) {
+    return -1;
+  }
   return buffer_push_tail(pc->video_rb, buf, len);
 #else
   return rtp_encoder_encode(&pc->vrtp_encoder, data, bytes);
@@ -258,6 +446,9 @@ int peer_connection_datachannel_send_sid(PeerConnection* pc, char* message, size
   }
 
 #if (CONFIG_DATA_BUFFER_SIZE) > 0
+  if (peer_connection_ensure_data_buffer(pc) < 0) {
+    return -1;
+  }
   return buffer_push_tail(pc->data_rb, (uint8_t*)message, len);
 #else
   if (pc->config.datachannel == DATA_CHANNEL_STRING)
@@ -331,6 +522,11 @@ static void peer_connection_state_new(PeerConnection* pc, DtlsSrtpRole role, int
   pc->dtls_srtp.udp_send = peer_connection_dtls_srtp_send;
 
   pc->sctp.connected = 0;
+  pc->last_ice_consent_time = 0;
+  pc->last_rtcp_rr_time = 0;
+  pc->remote_audio_seq_cycles = 0;
+  pc->remote_audio_max_seq = 0;
+  pc->remote_audio_seq_initialized = 0;
 
   if (isOfferer) {
     agent_clear_candidates(&pc->agent);
@@ -432,6 +628,11 @@ int peer_connection_loop(PeerConnection* pc) {
       if (dtls_srtp_handshake(&pc->dtls_srtp, NULL) == 0) {
         LOGD("DTLS-SRTP handshake done");
 
+        if (peer_connection_ensure_runtime_buffers(pc) < 0) {
+          STATE_CHANGED(pc, PEER_CONNECTION_FAILED);
+          break;
+        }
+
         if (pc->config.datachannel) {
           LOGI("SCTP create socket");
           sctp_create_association(&pc->sctp, &pc->dtls_srtp);
@@ -442,9 +643,24 @@ int peer_connection_loop(PeerConnection* pc) {
       }
       break;
     case PEER_CONNECTION_COMPLETED:
+      {
+        uint32_t now = ports_get_epoch_time();
+        if (pc->last_ice_consent_time == 0 || (now - pc->last_ice_consent_time) >= ICE_CONSENT_INTERVAL_MS) {
+          peer_connection_send_ice_consent(pc);
+          pc->last_ice_consent_time = now;
+        }
+      }
+
+      if (pc->config.audio_codec != CODEC_NONE) {
+        uint32_t now = ports_get_epoch_time();
+        if (pc->last_rtcp_rr_time == 0 || (now - pc->last_rtcp_rr_time) >= RTCP_RR_INTERVAL_MS) {
+          peer_connection_send_rtcp_rr(pc);
+          pc->last_rtcp_rr_time = now;
+        }
+      }
 
 #if (CONFIG_VIDEO_BUFFER_SIZE) > 0
-      data = buffer_peak_head(pc->video_rb, &bytes);
+      data = pc->video_rb ? buffer_peak_head(pc->video_rb, &bytes) : NULL;
       if (data) {
         rtp_encoder_encode(&pc->vrtp_encoder, data, bytes);
         buffer_pop_head(pc->video_rb);
@@ -452,7 +668,7 @@ int peer_connection_loop(PeerConnection* pc) {
 #endif
 
 #if (CONFIG_AUDIO_BUFFER_SIZE) > 0
-      data = buffer_peak_head(pc->audio_rb, &bytes);
+      data = pc->audio_rb ? buffer_peak_head(pc->audio_rb, &bytes) : NULL;
       if (data) {
         rtp_encoder_encode(&pc->artp_encoder, data, bytes);
         buffer_pop_head(pc->audio_rb);
@@ -460,7 +676,7 @@ int peer_connection_loop(PeerConnection* pc) {
 #endif
 
 #if (CONFIG_DATA_BUFFER_SIZE) > 0
-      data = buffer_peak_head(pc->data_rb, &bytes);
+      data = pc->data_rb ? buffer_peak_head(pc->data_rb, &bytes) : NULL;
       if (data) {
         if (pc->config.datachannel == DATA_CHANNEL_STRING)
           sctp_outgoing_data(&pc->sctp, (char*)data, bytes, PPID_STRING, 0);
@@ -475,31 +691,69 @@ int peer_connection_loop(PeerConnection* pc) {
 
         if (rtcp_probe(pc->agent_buf, pc->agent_ret)) {
           LOGD("Got RTCP packet");
+          peer_rtcp_rx_count++;
+          if (peer_rtcp_rx_count <= 12) {
+            LOGI("Peer RTCP rx #%u encrypted_len=%d", peer_rtcp_rx_count, pc->agent_ret);
+          }
           dtls_srtp_decrypt_rtcp_packet(&pc->dtls_srtp, pc->agent_buf, &pc->agent_ret);
-          peer_connection_incoming_rtcp(pc, pc->agent_buf, pc->agent_ret);
+          if (pc->agent_ret > 0) {
+            if (peer_rtcp_rx_count <= 12) {
+              LOGI("Peer RTCP rx #%u decrypted_len=%d type=%u",
+                   peer_rtcp_rx_count, pc->agent_ret, pc->agent_buf[1]);
+            }
+            peer_connection_incoming_rtcp(pc, pc->agent_buf, pc->agent_ret);
+          }
 
         } else if (dtls_srtp_probe(pc->agent_buf)) {
           int ret = dtls_srtp_read(&pc->dtls_srtp, pc->temp_buf, sizeof(pc->temp_buf));
           LOGD("Got DTLS data %d", ret);
 
           if (ret > 0) {
+            peer_dtls_app_count++;
+            if (peer_dtls_app_count <= 24) {
+              LOGI("Peer DTLS app data #%u len=%d first=%02x %02x %02x %02x",
+                   peer_dtls_app_count, ret, pc->temp_buf[0],
+                   ret > 1 ? pc->temp_buf[1] : 0,
+                   ret > 2 ? pc->temp_buf[2] : 0,
+                   ret > 3 ? pc->temp_buf[3] : 0);
+            }
             sctp_incoming_data(&pc->sctp, (char*)pc->temp_buf, ret);
+          } else if (ret < 0 && peer_dtls_app_count <= 24) {
+            LOGW("Peer DTLS app read returned %d", ret);
           }
 
         } else if (rtp_packet_validate(pc->agent_buf, pc->agent_ret)) {
           LOGD("Got RTP packet");
 
+          peer_rtp_rx_count++;
+          if (peer_rtp_rx_count <= 12) {
+            LOGI("Peer RTP rx #%u encrypted_len=%d", peer_rtp_rx_count, pc->agent_ret);
+          }
           dtls_srtp_decrypt_rtp_packet(&pc->dtls_srtp, pc->agent_buf, &pc->agent_ret);
+          if (pc->agent_ret <= 0) {
+            break;
+          }
 
           ssrc = rtp_get_ssrc(pc->agent_buf);
+          if (peer_rtp_rx_count <= 12) {
+            LOGI("Peer RTP rx #%u decrypted_len=%d ssrc=%lu expected_audio=%lu expected_video=%lu",
+                 peer_rtp_rx_count, pc->agent_ret, (unsigned long)ssrc,
+                 (unsigned long)pc->remote_assrc, (unsigned long)pc->remote_vssrc);
+          }
           if (ssrc == pc->remote_assrc) {
+            peer_connection_update_remote_audio_seq(pc, pc->agent_buf, pc->agent_ret);
             rtp_decoder_decode(&pc->artp_decoder, pc->agent_buf, pc->agent_ret);
           } else if (ssrc == pc->remote_vssrc) {
             rtp_decoder_decode(&pc->vrtp_decoder, pc->agent_buf, pc->agent_ret);
           }
 
         } else {
-          LOGW("Unknown data");
+          peer_unknown_rx_count++;
+          LOGW("Unknown data #%u len=%d first=%02x %02x %02x %02x",
+               peer_unknown_rx_count, pc->agent_ret, pc->agent_buf[0],
+               pc->agent_ret > 1 ? pc->agent_buf[1] : 0,
+               pc->agent_ret > 2 ? pc->agent_buf[2] : 0,
+               pc->agent_ret > 3 ? pc->agent_buf[3] : 0);
         }
       }
 
